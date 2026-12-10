@@ -1,5 +1,13 @@
 module.exports = (req) => {
   let observationSubmissionValidator = {
+    reassignSubmissionCreator: function () {
+      req.checkBody('entityId').exists().notEmpty().withMessage('required entityId (participant id)');
+      req.checkBody('entityType').exists().notEmpty().withMessage('required entityType');
+      req.checkBody('sourceId').exists().notEmpty().withMessage('required sourceId');
+      req.checkBody('targetId').exists().notEmpty().withMessage('required targetId');
+      req.checkBody('tenantId').exists().notEmpty().withMessage('required tenantId');
+    },
+
     isAllowed: function () {
       req.checkParams('_id').exists().withMessage('required observation submission id');
       req.checkQuery('evidenceId').exists().withMessage('required evidenceId');

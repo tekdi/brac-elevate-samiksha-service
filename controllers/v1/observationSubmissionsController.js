@@ -1055,6 +1055,29 @@ module.exports = class ObservationSubmissions extends Abstract {
   }
 
   /**
+   * Internal (internal-access-token): change the creator of the observation submissions made for the given
+   * entities from one user to another. Used when a participant is reassigned to a different Linkage Champion.
+   * @method
+   * @name reassignCreator
+   * @param {Object} req.body - { tenantId, entityIds[], fromUserId, toUserId, submissionIds? }
+   * @returns {JSON} { matched, modified, submissionIds }
+   */
+  async reassignCreator(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await observationSubmissionsHelper.reassignCreator(req.body);
+        return resolve({ message: 'Observation submissions reassigned successfully', result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
+
+  /**
   * @api {post} /assessment/api/v1/observationSubmissions/disable/:solutionId
   * @apiVersion 1.0.0
   * @apiName Disable Observation Submission Based on Solution Id 

@@ -234,7 +234,12 @@ module.exports = async function (req, res, next) {
     'organizationExtension/update',
     'organizationExtension/create',
     'organizationExtension/updateRelatedOrgs',
-    'programs/fetchProgramDetails'
+    'programs/fetchProgramDetails',
+    'solutions/formDetails',
+    'solutions/formImpact',
+    'questions/edit/',
+    'questions/copy/',
+    'questions/reorder/'
   ];
 
   let performInternalAccessTokenCheck = false;

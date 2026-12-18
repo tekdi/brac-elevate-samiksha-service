@@ -899,4 +899,31 @@ module.exports = class Questions extends Abstract {
       }
     });
   }
+
+  /**
+   * @api {post} /survey/v1/questions/deleteFromForm/:questionId Forms and Surveys: delete a question
+   * Removes the question from the template and a standalone form's shared copy. Existing project copies are not
+   * changed, and the question documents are kept so answers already given keep their question.
+   * @apiVersion 1.0.0
+   * @apiGroup Questions
+   * @apiHeader {String} internal-access-token Internal access token
+   * @apiParamExample {json} Request-Body:
+   * { "updatedBy": "<admin user id>" }
+   * @apiParamExample {json} Response:
+   * { "message": "Question deleted successfully", "status": 200, "result": { "sectionCode": "S1", "childCopiesUpdated": 1 } }
+   */
+  async deleteFromForm(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const result = await questionsHelper.deleteFormQuestion(req.params._id, req.body.updatedBy);
+        return resolve({ message: messageConstants.apiResponses.FORM_QUESTION_DELETED, result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
 };

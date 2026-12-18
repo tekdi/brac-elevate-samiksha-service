@@ -1278,7 +1278,7 @@ module.exports = class QuestionsHelper {
     }
     let removedValues = [];
     if (data.options !== undefined) {
-      const result = await _formResolveOptions(question, data.options);
+      const result = await _formResolveOptions(question, data.options, data.optionRules);
       changes.options = result.options;
       removedValues = result.removedValues;
     }
@@ -1574,6 +1574,115 @@ module.exports = class QuestionsHelper {
 
     return { sectionCode, childCopiesUpdated };
   }
+
+  /**
+   * Forms and Surveys (admin): delete a question from the template criteria and criteriaQuestions, and from a
+   * standalone form's shared copy (project copies are left as they are). The question documents are kept, so
+   * answers already given keep their question. Not allowed when another question of the form is shown based on
+   * it, or when it is the last question of its tab.
+   * @method
+   * @name deleteFormQuestion
+   * @param {String} questionId - template question id.
+   * @param {String} updatedBy - admin user id.
+   * @returns {Object} { sectionCode, childCopiesUpdated }
+   */
+  static async deleteFormQuestion(questionId, updatedBy) {
+    const id = _formObjectId(questionId, 'questionId');
+    const { apiResponses } = messageConstants;
+    const questionsCollection = database.models.questions.collection;
+    const criteriaCollection = database.models.criteria.collection;
+    const criteriaQuestionsCollection = database.models.criteriaQuestions.collection;
+
+    const question = await questionsCollection.findOne({ _id: id });
+    if (!question) throw { status: httpStatusCode.not_found.status, message: apiResponses.QUESTION_NOT_FOUND };
+
+    const { templateIds, childIds } = await _formCriteriaIdsForQuestion(id);
+    const [templateCriteria, childCriteria, criteriaQuestions] = await Promise.all([
+      criteriaCollection.find({ _id: { $in: templateIds } }).toArray(),
+      childIds.length ? criteriaCollection.find({ _id: { $in: childIds } }).toArray() : [],
+      criteriaQuestionsCollection.find({ _id: { $in: [...templateIds, ...childIds] } }).toArray(),
+    ]);
+    if (!templateCriteria.length) throw _formBadRequest(apiResponses.FORM_QUESTION_NOT_IN_CRITERIA);
+
+    const sectionCode = _formSectionCodeOf(templateCriteria[0].evidences, id);
+    const formQuestionIds = [];
+    for (const criteria of templateCriteria) {
+      const section = _formSection(criteria.evidences, _formSectionCodeOf(criteria.evidences, id));
+      if ((section?.questions || []).length <= 1) throw _formBadRequest(apiResponses.FORM_LAST_QUESTION_IN_TAB);
+      _formQuestionIds(criteria.evidences).forEach((questionRef) => formQuestionIds.push(questionRef));
+    }
+
+    // Only questions still in the form count: questions deleted before keep their documents (and conditions)
+    const dependent = await questionsCollection.findOne(
+      {
+        _id: {
+          $in: formQuestionIds
+            .filter((questionRef) => gen.utils.isValidMongoId(String(questionRef)))
+            .map((questionRef) => new ObjectId(String(questionRef))),
+        },
+        'visibleIf._id': { $in: [question.externalId, id, String(id)] },
+      },
+      { projection: { question: 1 } }
+    );
+    if (dependent) {
+      throw _formBadRequest(`${apiResponses.FORM_QUESTION_IN_USE} "${(dependent.question || [])[0] || ''}"`);
+    }
+
+    const now = new Date();
+    const templateCriteriaSet = { updatedAt: now };
+    if (updatedBy) templateCriteriaSet.updatedBy = updatedBy;
+    const criteriaOps = [];
+    templateCriteria.forEach((criteria) => {
+      if (!_formRemoveIds(criteria.evidences, [id])) return;
+      criteriaOps.push({
+        updateOne: {
+          filter: { _id: criteria._id },
+          update: { $set: { evidences: criteria.evidences, ...templateCriteriaSet } },
+        },
+      });
+    });
+
+    const childIdSet = new Set(childIds.map(String));
+    const removedIdsByChildCriteria = new Map();
+    const criteriaQuestionsOps = [];
+    const parentOps = [];
+    let childCopiesUpdated = 0;
+    for (const doc of criteriaQuestions) {
+      const isChild = childIdSet.has(String(doc._id));
+      const removed = _formRemoveEmbedded(doc.evidences, (embedded) =>
+        isChild ? _formIsCopyOf(embedded, question.externalId) : embedded.externalId === question.externalId
+      );
+      if (!removed.length) continue;
+
+      // Parents that show the removed question as a child, in the embedded copy and in their own document
+      removed.forEach((embedded) =>
+        _formRemoveFromParents(doc.evidences, embedded).forEach(({ _id: parentId, childRef }) =>
+          parentOps.push({ updateOne: { filter: { _id: parentId }, update: { $pull: { children: childRef } } } })
+        )
+      );
+      criteriaQuestionsOps.push(_formSetEvidences(doc));
+      if (isChild) {
+        removedIdsByChildCriteria.set(
+          String(doc._id),
+          removed.map((embedded) => embedded._id)
+        );
+        childCopiesUpdated++;
+      }
+    }
+
+    childCriteria.forEach((child) => {
+      const removedIds = removedIdsByChildCriteria.get(String(child._id)) || [];
+      if (_formRemoveIds(child.evidences, removedIds)) criteriaOps.push(_formSetEvidences(child));
+    });
+
+    await _formRunWrites([
+      _formWrite(questionsCollection, parentOps, ['children']),
+      _formWrite(criteriaCollection, criteriaOps, [...FORM_EVIDENCE_FIELDS, 'updatedAt', 'updatedBy']),
+      _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+    ]);
+
+    return { sectionCode, childCopiesUpdated };
+  }
 };
 
 // Fields saved before a Forms and Surveys write, to put back if a later write fails
@@ -1785,11 +1894,64 @@ function _formAddCopyToParents(evidences, source, copy) {
   return updatedParents;
 }
 
+/** Every question id in criteria.evidences[].sections[].questions */
+function _formQuestionIds(evidences) {
+  return (evidences || []).flatMap((evidence) =>
+    (evidence.sections || []).flatMap((section) => section.questions || [])
+  );
+}
+
+/** Remove these ids from criteria.evidences[].sections[].questions; true when one was found */
+function _formRemoveIds(evidences, questionIds) {
+  const ids = new Set(questionIds.map(String));
+  let removed = false;
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const kept = (section.questions || []).filter((questionId) => !ids.has(String(questionId)));
+      if (kept.length === (section.questions || []).length) continue;
+      section.questions = kept;
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/** Remove the matched embedded questions from criteriaQuestions evidences and return them */
+function _formRemoveEmbedded(evidences, predicate) {
+  const removed = [];
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const questions = section.questions || [];
+      removed.push(...questions.filter(predicate));
+      section.questions = questions.filter((embedded) => !predicate(embedded));
+    }
+  }
+  return removed;
+}
+
+/** Take the removed question out of children[] of every embedded parent; returns { _id, childRef } per parent */
+function _formRemoveFromParents(evidences, removed) {
+  const updatedParents = [];
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      for (const parent of section.questions || []) {
+        if (!Array.isArray(parent.children)) continue;
+        const childRef = parent.children.find((child) => _formIsSameRef(child, removed));
+        if (childRef === undefined) continue;
+        parent.children = parent.children.filter((child) => !_formIsSameRef(child, removed));
+        if (parent._id) updatedParents.push({ _id: parent._id, childRef });
+      }
+    }
+  }
+  return updatedParents;
+}
+
 /**
  * Validates an edited options list: existing options keep their value (labels can change), options without a
  * value are new and get the next free value (e.g. R8), and an option another question's condition uses cannot be removed.
+ * `rules` ({ add, edit, remove }, each on unless false) lets the caller turn off adding, relabelling or removing options.
  */
-async function _formResolveOptions(question, options) {
+async function _formResolveOptions(question, options, rules = {}) {
   const { apiResponses } = messageConstants;
   if (!Array.isArray(options) || !options.length) throw _formBadRequest(apiResponses.FORM_OPTION_REQUIRED);
 
@@ -1808,6 +1970,7 @@ async function _formResolveOptions(question, options) {
   }
 
   const removedValues = current.map((option) => String(option.value)).filter((value) => !seen.has(value));
+  _formCheckOptionRules(rules, options, currentByValue, removedValues);
   if (removedValues.length) {
     const dependents = await database.models.questions.collection
       .find(
@@ -1843,6 +2006,23 @@ async function _formResolveOptions(question, options) {
     return { value: `${prefix}${next}`, label };
   });
   return { options: resolved, removedValues };
+}
+
+/** Throws 403 when the options list adds, relabels or removes an option while that change is turned off */
+function _formCheckOptionRules(rules, options, currentByValue, removedValues) {
+  const { apiResponses } = messageConstants;
+  const forbidden = (message) => ({ status: httpStatusCode.forbidden.status, message });
+  const valueOf = (option) => (option.value === undefined || option.value === null ? '' : String(option.value));
+
+  if (rules.add === false && options.some((option) => !valueOf(option))) {
+    throw forbidden(apiResponses.FORM_OPTION_ADD_OFF);
+  }
+  const relabelled = options.some((option) => {
+    const value = valueOf(option);
+    return value && option.label.trim() !== String(currentByValue.get(value).label || '').trim();
+  });
+  if (rules.edit === false && relabelled) throw forbidden(apiResponses.FORM_OPTION_EDIT_OFF);
+  if (rules.remove === false && removedValues.length) throw forbidden(apiResponses.FORM_OPTION_REMOVE_OFF);
 }
 
 /** Template criteria holding the question, and the child criteria that must get the change too */

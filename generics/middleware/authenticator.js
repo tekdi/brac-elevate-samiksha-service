@@ -239,7 +239,8 @@ module.exports = async function (req, res, next) {
     'solutions/formImpact',
     'questions/edit/',
     'questions/copy/',
-    'questions/reorder/'
+    'questions/reorder/',
+    'questions/deleteFromForm/'
   ];
 
   let performInternalAccessTokenCheck = false;

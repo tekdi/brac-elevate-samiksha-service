@@ -3200,4 +3200,331 @@ module.exports = class ObservationsHelper {
       }
     });
   }
+
+  /**
+   * Hand a reassigned participant's observations and submissions over from the source coach to the target coach.
+   * Only records owned (`createdBy`) by `sourceId` are touched; records of anyone else (supervisor, support provider,
+   * the participant) and of other participants stay as they are. An observation is a coach's record that lists its
+   * participants in `entities`; a submission belongs to one participant (`entityId`) and to the coach (`createdBy`).
+   *  - target has no observation of the solution and the source observation holds only this participant
+   *      -> the observation itself moves: createdBy = target.
+   *  - target already has an observation of the solution -> participant is added to it, removed from the source one.
+   *  - source observation also holds other participants and the target has none -> a target observation is cloned
+   *      with just this participant; the others stay with the source.
+   *  - the participant's source-owned submissions follow their observation and get createdBy = target (also
+   *      observationInformation.createdBy when present). If the target observation already has submissions of the
+   *      participant they are renumbered after them (unique index: observationId + entityId + submissionNumber).
+   *  - source-owned submissions whose observation is missing only get the new owner (second step below).
+   * Safe to run again: once moved, nothing matches `sourceId` any more.
+   * @method
+   * @name reassignSubmissionCreator
+   * @param {Object} params
+   * @param {String} params.entityId - participant's entity id
+   * @param {String} params.entityType - entity type of the participant, e.g. "participant"
+   * @param {String} params.sourceId - coach the participant moves from
+   * @param {String} params.targetId - coach the participant moves to
+   * @param {String} params.tenantId
+   * @param {String} [params.userId] - participant's user id (not used to select records)
+   * @returns {Promise<Object>} counts of what moved, and `remainingWithSource` (must be 0)
+   */
+  static async reassignSubmissionCreator(params) {
+    const { reassignmentBackups } = database.models;
+    const tenantId = String(params.tenantId || '');
+    const externalId = String(params.externalId || '');
+    if (!externalId) throw { status: 400, message: 'externalId is required' };
+
+    // A backup that is still here belongs to an attempt that never finished: put its records back first, so the
+    // values saved for this attempt are the true originals
+    const stale = await reassignmentBackups.findOne({ externalId, tenantId }).lean();
+    if (stale) await ObservationsHelper.restoreReassignment(externalId, tenantId);
+
+    await reassignmentBackups.create({ externalId, tenantId, status: 'IN_PROGRESS' });
+    try {
+      const summary = await this._reassignSubmissionCreator(params, externalId);
+      // The backup stays until the caller commits (everything succeeded) or restores it
+      summary.backupId = externalId;
+      return summary;
+    } catch (error) {
+      try {
+        await ObservationsHelper.restoreReassignment(externalId, tenantId);
+      } catch (restoreError) {
+        console.error('reassignSubmissionCreator: restore after failure failed:', externalId, restoreError.message);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The whole reassignment succeeded: the saved originals are no longer needed.
+   * @param {String} externalId
+   * @param {String} tenantId
+   */
+  static async commitReassignment(externalId, tenantId) {
+    const res = await database.models.reassignmentBackups.deleteOne({ externalId: String(externalId), tenantId: String(tenantId) });
+    return { deleted: res.deletedCount || 0 };
+  }
+
+  /**
+   * Put observations / submissions back exactly as they were before the reassignment, then drop the backup.
+   * When the restore itself fails the backup is kept (status RESTORE_FAILED) so nothing is lost.
+   * @param {String} externalId
+   * @param {String} tenantId
+   */
+  static async restoreReassignment(externalId, tenantId) {
+    const { observations, observationSubmissions, reassignmentBackups } = database.models;
+    externalId = String(externalId);
+    tenantId = String(tenantId);
+    const backup = await reassignmentBackups.findOne({ externalId, tenantId }).lean();
+    if (!backup) return { restoredSubmissions: 0, restoredObservations: 0, found: false };
+    try {
+      // submissions first: their original (observationId, submissionNumber) slots are free again once they are back
+      for (const sub of backup.submissions || []) {
+        const set = {
+          createdBy: sub.createdBy,
+          observationId: new ObjectId(sub.observationId),
+          submissionNumber: sub.submissionNumber,
+        };
+        const update = { $set: set };
+        if (sub.title !== undefined && sub.title !== null) set.title = sub.title;
+        else update.$unset = { title: '' };
+        if (sub.observationInfoCreatedBy !== undefined) set['observationInformation.createdBy'] = sub.observationInfoCreatedBy;
+        await observationSubmissions.updateOne({ _id: new ObjectId(sub._id), tenantId }, update);
+      }
+      if ((backup.created || []).length) {
+        await observations.deleteMany({ _id: { $in: backup.created.map((id) => new ObjectId(id)) }, tenantId });
+      }
+      for (const obs of backup.observations || []) {
+        const entities = (obs.entities || []).map((e) => (e.objectId ? new ObjectId(e.value) : e.value));
+        await observations.updateOne({ _id: new ObjectId(obs._id), tenantId }, { $set: { createdBy: obs.createdBy, entities } });
+      }
+    } catch (error) {
+      await reassignmentBackups.updateOne({ externalId, tenantId }, { $set: { status: 'RESTORE_FAILED', error: String(error.message || error) } });
+      throw error;
+    }
+    await reassignmentBackups.deleteOne({ externalId, tenantId });
+    return { restoredSubmissions: (backup.submissions || []).length, restoredObservations: (backup.observations || []).length, found: true };
+  }
+
+  static async _reassignSubmissionCreator(params, externalId) {
+    const { observations, observationSubmissions, reassignmentBackups } = database.models;
+    const tenantFilter = { externalId, tenantId: String(params.tenantId || '') };
+    // Each original is written to the backup collection BEFORE the record is changed (once per record)
+    const savedObs = new Set();
+    const savedSubs = new Set();
+    const snapObs = async (o) => {
+      if (savedObs.has(String(o._id))) return;
+      savedObs.add(String(o._id));
+      await reassignmentBackups.updateOne(tenantFilter, {
+        $push: {
+          observations: {
+            _id: String(o._id),
+            createdBy: o.createdBy,
+            // entities is a mixed array: keep each entry's stored type
+            entities: (o.entities || []).map((e) => ({ value: String(e), objectId: typeof e === 'object' && e !== null })),
+          },
+        },
+      });
+    };
+    const snapSub = async (x) => {
+      if (savedSubs.has(String(x._id))) return;
+      savedSubs.add(String(x._id));
+      const entry = {
+        _id: String(x._id),
+        createdBy: x.createdBy,
+        observationId: String(x.observationId),
+        submissionNumber: x.submissionNumber,
+        title: x.title,
+      };
+      if (x.observationInformation && x.observationInformation.createdBy !== undefined) {
+        entry.observationInfoCreatedBy = x.observationInformation.createdBy;
+      }
+      await reassignmentBackups.updateOne(tenantFilter, { $push: { submissions: entry } });
+    };
+    const noteCreated = (id) => reassignmentBackups.updateOne(tenantFilter, { $push: { created: String(id) } });
+    // createdBy / ids are stored as strings or ObjectIds depending on the collection: compare them as strings
+    const str = (value) => (value === undefined || value === null ? '' : String(value));
+    const entityId = str(params.entityId);
+    // entityType is optional: when sent it scopes every query below to this kind of entity
+    const entityType = str(params.entityType);
+    const typeFilter = entityType ? { entityType } : {};
+    // Optional restriction to specific submissions (used to roll a reassignment back)
+    const restrictIds = Array.isArray(params.submissionIds) ? params.submissionIds.map(str) : null;
+    const restrict = restrictIds ? { _id: { $in: restrictIds.map((id) => new ObjectId(id)) } } : {};
+    const source = str(params.sourceId);
+    const target = str(params.targetId);
+    const tenantId = str(params.tenantId);
+
+    if (!entityId || !source || !target || !tenantId) {
+      throw { status: 400, message: 'entityId, sourceId, targetId and tenantId are required' };
+    }
+    // Handing a record over to its current owner would be a no-op that only hides a wrong request
+    if (source === target) {
+      throw { status: 400, message: 'sourceId and targetId must differ' };
+    }
+
+    // The participant id in both stored forms: observations.entities holds ObjectIds, submissions.entityId a string.
+    // Matching on both finds the participant whichever form a record uses.
+    const variants = [entityId];
+    if (ObjectId.isValid(entityId) && String(new ObjectId(entityId)) === entityId) variants.push(new ObjectId(entityId));
+    const variantStrings = variants.map(str);
+
+    const summary = {
+      entityId,
+      sourceId: source,
+      targetId: target,
+      observationsUpdated: 0,
+      observationsMerged: 0,
+      observationsCreated: 0,
+      submissionsUpdated: 0,
+      submissionsRenumbered: 0,
+      submissionIds: [],
+    };
+
+    // Only records created by the source coach are selected here (and everywhere below), so records of other users
+    // (supervisor, support provider, the participant) are never read for update
+    const sourceObservations = await observations
+      .find({ createdBy: source, tenantId, ...typeFilter, entities: { $in: variants } })
+      .lean();
+    const sourceSubmissions = await observationSubmissions
+      .find({ createdBy: source, tenantId, entityId, ...typeFilter, ...restrict }, { _id: 1, observationId: 1 })
+      .lean();
+
+    // A source-owned submission can sit in an observation the source does not own (so it was not found above):
+    // load those observations too, so the submission is moved together with its observation's outcome
+    const observationMap = new Map();
+    sourceObservations.forEach((o) => observationMap.set(str(o._id), o));
+    const missing = [
+      ...new Set(sourceSubmissions.map((s) => str(s.observationId)).filter((id) => id && !observationMap.has(id))),
+    ];
+    if (missing.length) {
+      const extra = await observations.find({ _id: { $in: missing }, tenantId }).lean();
+      extra.forEach((o) => observationMap.set(str(o._id), o));
+    }
+
+    for (const observation of observationMap.values()) {
+      const observationId = observation._id;
+      // Keep the form this observation stores the participant in (string or ObjectId); string when unknown
+      const stored = (observation.entities || []).find((e) => str(e) === entityId) ?? entityId;
+      // Where the participant's submissions end up: stays the same unless the observation is merged / cloned below
+      let targetObservationId = observationId;
+
+      // Only an observation the source coach owns is reshaped. One owned by someone else (e.g. a supervisor) is left
+      // as it is; only the source-owned submissions inside it are handed over further down.
+      if (str(observation.createdBy) === source) {
+        // Does the target coach already have an observation of the same solution?
+        const existing = await observations
+          .findOne({
+            createdBy: target,
+            solutionId: observation.solutionId,
+            tenantId,
+            orgId: observation.orgId,
+            status: { $ne: 'inactive' },
+            _id: { $ne: observationId },
+          })
+          .lean();
+        // Other participants on the source observation must stay with the source coach
+        const holdsOthers = (observation.entities || []).some((e) => !variantStrings.includes(str(e)));
+
+        if (existing) {
+          // Reuse the target's observation: add the participant to it and take them off the source one
+          await snapObs(existing);
+          await snapObs(observation);
+          await observations.updateOne({ _id: existing._id }, { $addToSet: { entities: { $each: [stored] } } });
+          await observations.updateOne({ _id: observationId }, { $pull: { entities: { $in: variants } } });
+          targetObservationId = existing._id;
+          summary.observationsMerged++;
+        } else if (holdsOthers) {
+          // The source observation cannot move (it has other participants): give the target a copy holding only
+          // this participant, then take the participant off the source one. The only case that creates a record.
+          const clone = { ...observation, createdBy: target, entities: [stored] };
+          ['_id', '__v', 'createdAt', 'updatedAt', 'userProfile'].forEach((key) => delete clone[key]);
+          await snapObs(observation);
+          // id is chosen and saved first, so a crash between the two steps cannot leave an unknown clone behind
+          clone._id = new ObjectId();
+          await noteCreated(clone._id);
+          const created = await observations.create(clone);
+          await observations.updateOne({ _id: observationId }, { $pull: { entities: { $in: variants } } });
+          targetObservationId = created._id;
+          summary.observationsCreated++;
+        } else {
+          // Only this participant is on it and the target has none: hand the observation itself over
+          await snapObs(observation);
+          await observations.updateOne({ _id: observationId }, { $set: { createdBy: target } });
+          summary.observationsUpdated++;
+        }
+      }
+
+      // The participant's submissions in this observation that the source coach owns. They are handled here, in the
+      // observation loop, because they have to follow their observation (new observationId / submission number).
+      const submissions = await observationSubmissions
+        .find({ observationId, entityId, createdBy: source, tenantId, ...restrict })
+        .sort({ submissionNumber: 1 })
+        .lean();
+      if (!submissions.length) continue;
+
+      // Submissions change observation only when the observation was merged / cloned above
+      const moving = str(targetObservationId) !== str(observationId);
+      // Highest submission number the participant already has in the target observation: moved ones are numbered
+      // after it, because (observationId, entityId, submissionNumber) is unique
+      let next = 0;
+      if (moving) {
+        const last = await observationSubmissions
+          .find({ observationId: targetObservationId, entityId, tenantId }, { submissionNumber: 1 })
+          .sort({ submissionNumber: -1 })
+          .limit(1)
+          .lean();
+        next = (last[0] && last[0].submissionNumber) || 0;
+      }
+
+      for (const submission of submissions) {
+        const set = { createdBy: target };
+        // The submission keeps a copy of its observation's owner: update it too, but only when it has one
+        if (submission.observationInformation) set['observationInformation.createdBy'] = target;
+        if (moving) {
+          set.observationId = targetObservationId;
+          // Renumber only when the target observation already has submissions of this participant
+          if (next > 0) {
+            next += 1;
+            set.submissionNumber = next;
+            // Keep the default "Observation <n>" title in step with the new number; custom titles stay
+            if (str(submission.title) === `Observation ${submission.submissionNumber}`) set.title = `Observation ${next}`;
+            summary.submissionsRenumbered++;
+          }
+        }
+        await snapSub(submission);
+        await observationSubmissions.updateOne({ _id: submission._id }, { $set: set });
+        summary.submissionsUpdated++;
+        summary.submissionIds.push(str(submission._id));
+      }
+    }
+
+    // Source-owned submissions still left here belong to an observation that no longer exists, so the loop never
+    // reached them (everything else was handed over above and no longer matches createdBy = source, hence nothing is
+    // updated twice). Only the owner changes. Two updates, because observationInformation.createdBy must not be
+    // created on submissions that have no observationInformation.
+    const orphans = await observationSubmissions
+      .find({ createdBy: source, tenantId, entityId, ...typeFilter, ...restrict }, { createdBy: 1, observationId: 1, submissionNumber: 1, title: 1, observationInformation: 1 })
+      .lean();
+    for (const o of orphans) await snapSub(o);
+    const orphanIds = orphans.map((d) => d._id);
+    const orphanInfoIds = orphans.filter((d) => d.observationInformation).map((d) => d._id);
+    if (orphanIds.length) {
+      await observationSubmissions.updateMany({ _id: { $in: orphanIds } }, { $set: { createdBy: target } });
+      if (orphanInfoIds.length) {
+        await observationSubmissions.updateMany(
+          { _id: { $in: orphanInfoIds } },
+          { $set: { 'observationInformation.createdBy': target } }
+        );
+      }
+      summary.submissionsUpdated += orphanIds.length;
+      orphanIds.forEach((id) => summary.submissionIds.push(str(id)));
+    }
+
+    // Verification: nothing of this participant may still be owned by the source coach
+    summary.remainingWithSource = {
+      observations: await observations.countDocuments({ createdBy: source, tenantId, ...typeFilter, entities: { $in: variants } }),
+      observationSubmissions: await observationSubmissions.countDocuments({ createdBy: source, tenantId, entityId, ...typeFilter }),
+    };
+    return summary;
+  }
 };

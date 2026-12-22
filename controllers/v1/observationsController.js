@@ -2092,4 +2092,68 @@ module.exports = class Observations extends Abstract {
       }
     });
   }
+
+   /**
+   * Internal (internal-access-token): change the creator of the observation submissions made for the given
+   * entities from one user to another. Used when a participant is reassigned to a different Linkage Champion.
+   * @method
+   * @name reassignCreator
+   * @param {Object} req.body - { tenantId, entityIds[], fromUserId, toUserId, submissionIds? }
+   * @returns {JSON} { matched, modified, submissionIds }
+   */
+  async reassignCreator(req) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        // Request contract used by the project service: { tenantId, entityIds[], fromUserId, toUserId, entityType?, submissionIds? }
+        // { tenantId, commit: [externalId] } drops the saved originals once the whole reassignment succeeded;
+        // { tenantId, restore: [externalId] } puts the records back from them (and drops them)
+        const body = req.body || {};
+        if (Array.isArray(body.commit) || Array.isArray(body.restore)) {
+          if (!body.tenantId) throw { status: httpStatusCode.bad_request.status, message: 'tenantId is required' };
+          const out = [];
+          for (const id of body.commit || []) out.push(await observationsHelper.commitReassignment(id, body.tenantId));
+          for (const id of body.restore || []) out.push(await observationsHelper.restoreReassignment(id, body.tenantId));
+          return resolve({ message: 'Observation reassignment backup processed', result: { processed: out } });
+        }
+        const { tenantId, fromUserId, toUserId, entityType, submissionIds, externalId } = body;
+        const entityIds = [...new Set((req.body?.entityIds || []).map(String).filter(Boolean))];
+        if (!entityIds.length) {
+          throw { status: httpStatusCode.bad_request.status, message: 'entityIds are required' };
+        }
+        const result = { matched: 0, modified: 0, submissionIds: [], backupIds: [], details: [] };
+        try {
+        for (const entityId of entityIds) {
+          const r = await observationsHelper.reassignSubmissionCreator({
+            tenantId,
+            entityId,
+            entityType,
+            sourceId: fromUserId,
+            targetId: toUserId,
+            submissionIds,
+            // one backup per participant: <batchId>-<originalId>-<targetId>-<userId> (entity id added when several)
+            externalId: entityIds.length > 1 ? `${externalId}-${entityId}` : externalId,
+          });
+          result.matched += r.submissionIds.length;
+          result.modified += r.submissionsUpdated;
+          result.submissionIds.push(...r.submissionIds);
+          result.backupIds.push(r.backupId);
+          result.details.push(r);
+        }
+        } catch (error) {
+          // a failed entity restored itself; put back the ones already done in this call too
+          for (const id of result.backupIds) {
+            await observationsHelper.restoreReassignment(id, tenantId).catch((e) => console.error('restore failed:', id, e.message));
+          }
+          throw error;
+        }
+        return resolve({ message: 'Observation submissions reassigned successfully', result });
+      } catch (error) {
+        return reject({
+          status: error.status || httpStatusCode.internal_server_error.status,
+          message: error.message || httpStatusCode.internal_server_error.message,
+          errorObject: error,
+        });
+      }
+    });
+  }
 };

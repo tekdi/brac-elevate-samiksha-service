@@ -909,50 +909,6 @@ module.exports = class ObservationSubmissionsHelper {
     });
   }
   
-
-  /**
-   * Hand the observation submissions a Linkage Champion created for a participant over to another Linkage Champion.
-   * Only `createdBy` changes. Pass `submissionIds` to restrict the update (used to roll a reassignment back).
-   * @method
-   * @name reassignCreator
-   * @param {Object} data - { tenantId, entityIds: [String], fromUserId, toUserId, submissionIds?: [String] }
-   * @returns {Promise<Object>} { matched, modified, submissionIds }
-   */
-  static reassignCreator(data = {}) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const { tenantId, fromUserId, toUserId } = data;
-        const entityIds = (data.entityIds || []).map(String).filter(Boolean);
-        if (!tenantId || !fromUserId || !toUserId || !entityIds.length) {
-          throw { status: 400, message: 'tenantId, fromUserId, toUserId and entityIds are required' };
-        }
-        if (String(fromUserId) === String(toUserId)) {
-          throw { status: 400, message: 'fromUserId and toUserId must differ' };
-        }
-
-        const filter = { tenantId, entityId: { $in: entityIds }, createdBy: String(fromUserId) };
-        if (Array.isArray(data.submissionIds)) {
-          filter._id = { $in: data.submissionIds.map((id) => new ObjectId(id)) };
-        }
-
-        const model = database.models.observationSubmissions;
-        const found = await model.find(filter, { _id: 1 }).lean();
-        const ids = found.map((d) => d._id);
-        let modified = 0;
-        if (ids.length) {
-          const res = await model.updateMany(
-            { _id: { $in: ids } },
-            { $set: { createdBy: String(toUserId), updatedAt: new Date() } },
-          );
-          modified = res.modifiedCount ?? res.nModified ?? 0;
-        }
-        return resolve({ matched: ids.length, modified, submissionIds: ids.map(String) });
-      } catch (error) {
-        return reject(error);
-      }
-    });
-  }
-
   /**
    * Disable Observation Submission Based on Solution Id
    * @method

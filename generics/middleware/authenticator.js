@@ -187,7 +187,7 @@ module.exports = async function (req, res, next) {
 	}
 
   let internalAccessApiPaths = [
-    'observationSubmissions/reassignCreator',
+    'observations/reassignCreator',
     'createGesture',
     'createEmoji',
     'solutionDetails',

@@ -1278,7 +1278,7 @@ module.exports = class QuestionsHelper {
     }
     let removedValues = [];
     if (data.options !== undefined) {
-      const result = await _formResolveOptions(question, data.options, data.optionRules);
+      const result = await _formResolveOptions(question, data.options);
       changes.options = result.options;
       removedValues = result.removedValues;
     }
@@ -1962,9 +1962,8 @@ function _formRemoveFromParents(evidences, removed) {
 /**
  * Validates an edited options list: existing options keep their value (labels can change), options without a
  * value are new and get the next free value (e.g. R8), and an option another question's condition uses cannot be removed.
- * `rules` ({ add, edit, remove }, each on unless false) lets the caller turn off adding, relabelling or removing options.
  */
-async function _formResolveOptions(question, options, rules = {}) {
+async function _formResolveOptions(question, options) {
   const { apiResponses } = messageConstants;
   if (!Array.isArray(options) || !options.length) throw _formBadRequest(apiResponses.FORM_OPTION_REQUIRED);
 
@@ -1983,7 +1982,6 @@ async function _formResolveOptions(question, options, rules = {}) {
   }
 
   const removedValues = current.map((option) => String(option.value)).filter((value) => !seen.has(value));
-  _formCheckOptionRules(rules, options, currentByValue, removedValues);
   if (removedValues.length) {
     const dependents = await database.models.questions.collection
       .find(
@@ -2019,23 +2017,6 @@ async function _formResolveOptions(question, options, rules = {}) {
     return { value: `${prefix}${next}`, label };
   });
   return { options: resolved, removedValues };
-}
-
-/** Throws 403 when the options list adds, relabels or removes an option while that change is turned off */
-function _formCheckOptionRules(rules, options, currentByValue, removedValues) {
-  const { apiResponses } = messageConstants;
-  const forbidden = (message) => ({ status: httpStatusCode.forbidden.status, message });
-  const valueOf = (option) => (option.value === undefined || option.value === null ? '' : String(option.value));
-
-  if (rules.add === false && options.some((option) => !valueOf(option))) {
-    throw forbidden(apiResponses.FORM_OPTION_ADD_OFF);
-  }
-  const relabelled = options.some((option) => {
-    const value = valueOf(option);
-    return value && option.label.trim() !== String(currentByValue.get(value).label || '').trim();
-  });
-  if (rules.edit === false && relabelled) throw forbidden(apiResponses.FORM_OPTION_EDIT_OFF);
-  if (rules.remove === false && removedValues.length) throw forbidden(apiResponses.FORM_OPTION_REMOVE_OFF);
 }
 
 /**

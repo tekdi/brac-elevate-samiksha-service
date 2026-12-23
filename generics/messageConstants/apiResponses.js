@@ -498,4 +498,7 @@ module.exports = {
   FORM_UNKNOWN_OPTION_VALUE: 'Unknown option value',
   FORM_DUPLICATE_OPTION_VALUE: 'Duplicate option value',
   FORM_OPTION_IN_USE: 'cannot be removed, a question is shown based on it:',
+  FORM_QUESTION_DELETED: 'Question deleted successfully',
+  FORM_QUESTION_IN_USE: 'This question cannot be deleted, a question is shown based on it:',
+  FORM_LAST_QUESTION_IN_TAB: 'The last question of a tab cannot be deleted',
 };

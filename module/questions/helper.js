@@ -1406,6 +1406,7 @@ module.exports = class QuestionsHelper {
     const newQuestions = [newQuestion];
     const criteriaOps = [_formSetEvidences({ _id: targetCriteriaId, evidences: targetEvidences })];
     const criteriaQuestionsOps = [];
+    const sequenceDocs = [];
     const parentOps = [];
     const pushToParent = ({ _id: parentId, childRef }) =>
       parentOps.push({ updateOne: { filter: { _id: parentId }, update: { $push: { children: childRef } } } });
@@ -1435,6 +1436,7 @@ module.exports = class QuestionsHelper {
     ) {
       if (!isOtherTab) _formAddCopyToParents(templateCq.evidences, source, newQuestion);
       criteriaQuestionsOps.push(_formSetEvidences(templateCq));
+      sequenceDocs.push(templateCq);
     }
 
     const childCqById = new Map(childCqs.map((doc) => [String(doc._id), doc]));
@@ -1462,6 +1464,7 @@ module.exports = class QuestionsHelper {
         _formAddCopyToParents(childCq.evidences, childSource, childCopy).forEach(pushToParent);
       }
       criteriaQuestionsOps.push(_formSetEvidences(childCq));
+      sequenceDocs.push(childCq);
 
       if (_formInsertIdAfter(child.evidences || [], childAnchor._id, childCopy._id)) {
         criteriaOps.push(_formSetEvidences(child));
@@ -1475,6 +1478,7 @@ module.exports = class QuestionsHelper {
       _formWrite(questionsCollection, parentOps, ['children']),
       _formWrite(criteriaCollection, criteriaOps, FORM_EVIDENCE_FIELDS),
       _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+      await _formSequenceWrite(sequenceDocs),
     ]);
 
     return { _id: newId, externalId: newExternalId, sectionCode: targetSection, childCopiesUpdated };
@@ -1518,6 +1522,7 @@ module.exports = class QuestionsHelper {
     if (updatedBy) criteriaSet.updatedBy = updatedBy;
     const criteriaOps = [{ updateOne: { filter: { _id: templateCriteriaId }, update: { $set: criteriaSet } } }];
     const criteriaQuestionsOps = [];
+    const sequenceDocs = [];
 
     const childCriteriaIds = await _formSharedChildCriteriaIds([templateCriteriaId]);
     const [questions, templateCq, childCriteria, childCqs] = await Promise.all([
@@ -1538,6 +1543,7 @@ module.exports = class QuestionsHelper {
       )
     ) {
       criteriaQuestionsOps.push(_formSetEvidences(templateCq));
+      sequenceDocs.push(templateCq);
     }
 
     const childCqById = new Map(childCqs.map((doc) => [String(doc._id), doc]));
@@ -1554,6 +1560,7 @@ module.exports = class QuestionsHelper {
         embedded.map((q) => (item) => item === q)
       );
       criteriaQuestionsOps.push(_formSetEvidences(childCq));
+      sequenceDocs.push(childCq);
       const childSection = _formSection(child.evidences, sectionCode);
       if (
         childSection &&
@@ -1570,6 +1577,106 @@ module.exports = class QuestionsHelper {
     await _formRunWrites([
       _formWrite(criteriaCollection, criteriaOps, [...FORM_EVIDENCE_FIELDS, 'updatedAt', 'updatedBy']),
       _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+      await _formSequenceWrite(sequenceDocs),
+    ]);
+
+    return { sectionCode, childCopiesUpdated };
+  }
+
+  /**
+   * Forms and Surveys (admin): delete a question from the template criteria and criteriaQuestions, and from a
+   * standalone form's shared copy (project copies are left as they are). The question documents are kept, so
+   * answers already given keep their question. Not allowed when another question of the form is shown based on
+   * it, or when it is the last question of its tab.
+   * @method
+   * @name deleteFormQuestion
+   * @param {String} questionId - template question id.
+   * @param {String} updatedBy - admin user id.
+   * @returns {Object} { sectionCode, childCopiesUpdated }
+   */
+  static async deleteFormQuestion(questionId, updatedBy) {
+    const id = _formObjectId(questionId, 'questionId');
+    const { apiResponses } = messageConstants;
+    const questionsCollection = database.models.questions.collection;
+    const criteriaCollection = database.models.criteria.collection;
+    const criteriaQuestionsCollection = database.models.criteriaQuestions.collection;
+
+    const question = await questionsCollection.findOne({ _id: id });
+    if (!question) throw { status: httpStatusCode.not_found.status, message: apiResponses.QUESTION_NOT_FOUND };
+
+    const { templateIds, childIds } = await _formCriteriaIdsForQuestion(id);
+    const [templateCriteria, childCriteria, criteriaQuestions] = await Promise.all([
+      criteriaCollection.find({ _id: { $in: templateIds } }).toArray(),
+      childIds.length ? criteriaCollection.find({ _id: { $in: childIds } }).toArray() : [],
+      criteriaQuestionsCollection.find({ _id: { $in: [...templateIds, ...childIds] } }).toArray(),
+    ]);
+    if (!templateCriteria.length) throw _formBadRequest(apiResponses.FORM_QUESTION_NOT_IN_CRITERIA);
+
+    const sectionCode = _formSectionCodeOf(templateCriteria[0].evidences, id);
+    const formQuestionIds = [];
+    for (const criteria of templateCriteria) {
+      const section = _formSection(criteria.evidences, _formSectionCodeOf(criteria.evidences, id));
+      if ((section?.questions || []).length <= 1) throw _formBadRequest(apiResponses.FORM_LAST_QUESTION_IN_TAB);
+      formQuestionIds.push(..._formQuestionIds(criteria.evidences).map(String));
+    }
+
+    // Only questions still in the form count: questions deleted before keep their documents (and conditions)
+    const dependent = await questionsCollection.findOne(
+      {
+        _id: { $in: formQuestionIds.filter((ref) => gen.utils.isValidMongoId(ref)).map((ref) => new ObjectId(ref)) },
+        'visibleIf._id': { $in: [question.externalId, id, String(id)] },
+      },
+      { projection: { question: 1 } }
+    );
+    if (dependent) {
+      throw _formBadRequest(`${apiResponses.FORM_QUESTION_IN_USE} "${(dependent.question || [])[0] || ''}"`);
+    }
+
+    const criteriaSet = { updatedAt: new Date(), ...(updatedBy && { updatedBy }) };
+    const criteriaOps = [];
+    for (const criteria of templateCriteria) {
+      if (!_formRemoveIds(criteria.evidences, [id])) continue;
+      criteriaOps.push({
+        updateOne: {
+          filter: { _id: criteria._id },
+          update: { $set: { evidences: criteria.evidences, ...criteriaSet } },
+        },
+      });
+    }
+
+    const childIdSet = new Set(childIds.map(String));
+    const childCriteriaById = new Map(childCriteria.map((child) => [String(child._id), child]));
+    const changedDocs = [];
+    const removedExternalIds = [];
+    const parentOps = [];
+    let childCopiesUpdated = 0;
+    for (const doc of criteriaQuestions) {
+      const isChild = childIdSet.has(String(doc._id));
+      const removed = _formRemoveEmbedded(doc.evidences, (embedded) =>
+        isChild ? _formIsCopyOf(embedded, question.externalId) : embedded.externalId === question.externalId
+      );
+      if (!removed.length) continue;
+
+      changedDocs.push(doc);
+      for (const embedded of removed) {
+        removedExternalIds.push(embedded.externalId);
+        _formRemoveFromParents(doc.evidences, embedded).forEach(({ _id: parentId, childRef }) =>
+          parentOps.push({ updateOne: { filter: { _id: parentId }, update: { $pull: { children: childRef } } } })
+        );
+      }
+      if (!isChild) continue;
+      childCopiesUpdated++;
+      const child = childCriteriaById.get(String(doc._id));
+      const removedIds = removed.map((embedded) => embedded._id);
+      if (child && _formRemoveIds(child.evidences, removedIds)) criteriaOps.push(_formSetEvidences(child));
+    }
+
+    const criteriaQuestionsOps = changedDocs.map((doc) => _formSetEvidences(doc));
+    await _formRunWrites([
+      _formWrite(questionsCollection, parentOps, ['children']),
+      _formWrite(criteriaCollection, criteriaOps, [...FORM_EVIDENCE_FIELDS, 'updatedAt', 'updatedBy']),
+      _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
+      await _formSequenceWrite(changedDocs, removedExternalIds),
     ]);
 
     return { sectionCode, childCopiesUpdated };
@@ -1785,6 +1892,58 @@ function _formAddCopyToParents(evidences, source, copy) {
   return updatedParents;
 }
 
+/** Every question id in criteria.evidences[].sections[].questions */
+function _formQuestionIds(evidences) {
+  return (evidences || []).flatMap((evidence) =>
+    (evidence.sections || []).flatMap((section) => section.questions || [])
+  );
+}
+
+/** Remove these ids from criteria.evidences[].sections[].questions; true when one was found */
+function _formRemoveIds(evidences, questionIds) {
+  const ids = new Set(questionIds.map(String));
+  let removed = false;
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const kept = (section.questions || []).filter((questionId) => !ids.has(String(questionId)));
+      if (kept.length === (section.questions || []).length) continue;
+      section.questions = kept;
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/** Remove the matched embedded questions from criteriaQuestions evidences and return them */
+function _formRemoveEmbedded(evidences, predicate) {
+  const removed = [];
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      const questions = section.questions || [];
+      removed.push(...questions.filter(predicate));
+      section.questions = questions.filter((embedded) => !predicate(embedded));
+    }
+  }
+  return removed;
+}
+
+/** Take the removed question out of children[] of every embedded parent; returns { _id, childRef } per parent */
+function _formRemoveFromParents(evidences, removed) {
+  const updatedParents = [];
+  for (const evidence of evidences || []) {
+    for (const section of evidence.sections || []) {
+      for (const parent of section.questions || []) {
+        if (!Array.isArray(parent.children)) continue;
+        const childRef = parent.children.find((child) => _formIsSameRef(child, removed));
+        if (childRef === undefined) continue;
+        parent.children = parent.children.filter((child) => !_formIsSameRef(child, removed));
+        if (parent._id) updatedParents.push({ _id: parent._id, childRef });
+      }
+    }
+  }
+  return updatedParents;
+}
+
 /**
  * Validates an edited options list: existing options keep their value (labels can change), options without a
  * value are new and get the next free value (e.g. R8), and an option another question's condition uses cannot be removed.
@@ -1843,6 +2002,80 @@ async function _formResolveOptions(question, options) {
     return { value: `${prefix}${next}`, label };
   });
   return { options: resolved, removedValues };
+}
+
+/**
+ * The form shown to users is sorted by solution.questionSequenceByEcm (questions not in it go to the end), so after
+ * a change the tabs of these criteriaQuestions documents are synced into the sequence of every solution using them.
+ * Questions of other criteria keep their places. `removedExternalIds` are taken out of the sequence.
+ */
+async function _formSequenceWrite(criteriaQuestionsDocs, removedExternalIds = []) {
+  if (!criteriaQuestionsDocs.length) return null;
+  const solutionsCollection = database.models.solutions.collection;
+  const docById = new Map(criteriaQuestionsDocs.map((doc) => [String(doc._id), doc]));
+  const solutions = await solutionsCollection
+    .find(
+      {
+        'themes.criteria.criteriaId': { $in: criteriaQuestionsDocs.map((doc) => doc._id) },
+        questionSequenceByEcm: { $exists: true },
+      },
+      { projection: { themes: 1, questionSequenceByEcm: 1 } }
+    )
+    .toArray();
+
+  const ops = [];
+  for (const solution of solutions) {
+    const sequence = solution.questionSequenceByEcm || {};
+    const criteriaIds = (solution.themes || []).flatMap((theme) =>
+      (theme.criteria || []).map((criteria) => String(criteria.criteriaId))
+    );
+    let changed = false;
+    criteriaIds.forEach((criteriaId) => {
+      (docById.get(criteriaId)?.evidences || []).forEach((evidence) => {
+        (evidence.sections || []).forEach((section) => {
+          const current = sequence[evidence.code]?.[section.code];
+          if (!Array.isArray(current)) return;
+          const ordered = (section.questions || []).map((question) => question.externalId).filter(Boolean);
+          const synced = _formSyncSequence(current, ordered, removedExternalIds);
+          if (synced.join() === current.join()) return;
+          sequence[evidence.code][section.code] = synced;
+          changed = true;
+        });
+      });
+    });
+    if (changed) {
+      ops.push({ updateOne: { filter: { _id: solution._id }, update: { $set: { questionSequenceByEcm: sequence } } } });
+    }
+  }
+  return _formWrite(solutionsCollection, ops, ['questionSequenceByEcm']);
+}
+
+/**
+ * New sequence of a tab: `removed` taken out, questions of `ordered` that are missing go after the question before
+ * them, and the places held by `ordered` questions get them in that order.
+ */
+function _formSyncSequence(sequence, ordered, removed) {
+  const dropped = new Set(removed);
+  const list = sequence.filter((externalId) => !dropped.has(externalId));
+  ordered.forEach((externalId, index) => {
+    if (list.includes(externalId)) return;
+    const previous = ordered
+      .slice(0, index)
+      .reverse()
+      .find((id) => list.includes(id));
+    if (previous) {
+      list.splice(list.indexOf(previous) + 1, 0, externalId);
+      return;
+    }
+    const next = ordered.slice(index + 1).find((id) => list.includes(id));
+    if (next) list.splice(list.indexOf(next), 0, externalId);
+    else list.push(externalId);
+  });
+
+  const inTab = new Set(ordered);
+  const places = list.reduce((indexes, externalId, index) => (inTab.has(externalId) ? [...indexes, index] : indexes), []);
+  places.forEach((place, i) => (list[place] = ordered[i]));
+  return list;
 }
 
 /** Template criteria holding the question, and the child criteria that must get the change too */

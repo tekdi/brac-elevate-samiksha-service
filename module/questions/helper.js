@@ -1617,17 +1617,13 @@ module.exports = class QuestionsHelper {
     for (const criteria of templateCriteria) {
       const section = _formSection(criteria.evidences, _formSectionCodeOf(criteria.evidences, id));
       if ((section?.questions || []).length <= 1) throw _formBadRequest(apiResponses.FORM_LAST_QUESTION_IN_TAB);
-      _formQuestionIds(criteria.evidences).forEach((questionRef) => formQuestionIds.push(questionRef));
+      formQuestionIds.push(..._formQuestionIds(criteria.evidences).map(String));
     }
 
     // Only questions still in the form count: questions deleted before keep their documents (and conditions)
     const dependent = await questionsCollection.findOne(
       {
-        _id: {
-          $in: formQuestionIds
-            .filter((questionRef) => gen.utils.isValidMongoId(String(questionRef)))
-            .map((questionRef) => new ObjectId(String(questionRef))),
-        },
+        _id: { $in: formQuestionIds.filter((ref) => gen.utils.isValidMongoId(ref)).map((ref) => new ObjectId(ref)) },
         'visibleIf._id': { $in: [question.externalId, id, String(id)] },
       },
       { projection: { question: 1 } }
@@ -1636,24 +1632,21 @@ module.exports = class QuestionsHelper {
       throw _formBadRequest(`${apiResponses.FORM_QUESTION_IN_USE} "${(dependent.question || [])[0] || ''}"`);
     }
 
-    const now = new Date();
-    const templateCriteriaSet = { updatedAt: now };
-    if (updatedBy) templateCriteriaSet.updatedBy = updatedBy;
+    const criteriaSet = { updatedAt: new Date(), ...(updatedBy && { updatedBy }) };
     const criteriaOps = [];
-    templateCriteria.forEach((criteria) => {
-      if (!_formRemoveIds(criteria.evidences, [id])) return;
+    for (const criteria of templateCriteria) {
+      if (!_formRemoveIds(criteria.evidences, [id])) continue;
       criteriaOps.push({
         updateOne: {
           filter: { _id: criteria._id },
-          update: { $set: { evidences: criteria.evidences, ...templateCriteriaSet } },
+          update: { $set: { evidences: criteria.evidences, ...criteriaSet } },
         },
       });
-    });
+    }
 
     const childIdSet = new Set(childIds.map(String));
-    const removedIdsByChildCriteria = new Map();
-    const criteriaQuestionsOps = [];
-    const sequenceDocs = [];
+    const childCriteriaById = new Map(childCriteria.map((child) => [String(child._id), child]));
+    const changedDocs = [];
     const removedExternalIds = [];
     const parentOps = [];
     let childCopiesUpdated = 0;
@@ -1664,34 +1657,26 @@ module.exports = class QuestionsHelper {
       );
       if (!removed.length) continue;
 
-      // Parents that show the removed question as a child, in the embedded copy and in their own document
-      removed.forEach((embedded) =>
+      changedDocs.push(doc);
+      for (const embedded of removed) {
+        removedExternalIds.push(embedded.externalId);
         _formRemoveFromParents(doc.evidences, embedded).forEach(({ _id: parentId, childRef }) =>
           parentOps.push({ updateOne: { filter: { _id: parentId }, update: { $pull: { children: childRef } } } })
-        )
-      );
-      criteriaQuestionsOps.push(_formSetEvidences(doc));
-      sequenceDocs.push(doc);
-      removed.forEach((embedded) => removedExternalIds.push(embedded.externalId));
-      if (isChild) {
-        removedIdsByChildCriteria.set(
-          String(doc._id),
-          removed.map((embedded) => embedded._id)
         );
-        childCopiesUpdated++;
       }
+      if (!isChild) continue;
+      childCopiesUpdated++;
+      const child = childCriteriaById.get(String(doc._id));
+      const removedIds = removed.map((embedded) => embedded._id);
+      if (child && _formRemoveIds(child.evidences, removedIds)) criteriaOps.push(_formSetEvidences(child));
     }
 
-    childCriteria.forEach((child) => {
-      const removedIds = removedIdsByChildCriteria.get(String(child._id)) || [];
-      if (_formRemoveIds(child.evidences, removedIds)) criteriaOps.push(_formSetEvidences(child));
-    });
-
+    const criteriaQuestionsOps = changedDocs.map((doc) => _formSetEvidences(doc));
     await _formRunWrites([
       _formWrite(questionsCollection, parentOps, ['children']),
       _formWrite(criteriaCollection, criteriaOps, [...FORM_EVIDENCE_FIELDS, 'updatedAt', 'updatedBy']),
       _formWrite(criteriaQuestionsCollection, criteriaQuestionsOps, FORM_EVIDENCE_FIELDS),
-      await _formSequenceWrite(sequenceDocs, removedExternalIds),
+      await _formSequenceWrite(changedDocs, removedExternalIds),
     ]);
 
     return { sectionCode, childCopiesUpdated };
